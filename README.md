@@ -38,3 +38,9 @@ There is no authentication, so anyone who knows the backend URL can read and cha
 - `POST /api/quotations/:id/duplicate`: copy without customer details, to reuse for someone else.
 - `POST /api/quotations/:id/confirm` `{ customer, customerPhone, customerEmail, house, address, dueDate }`: the customer accepted. **Only now** an invoice is created (`INV-xxxx`) for that customer; the quotation becomes `Confirmed` and keeps `invoiceId`. A customer name is required. Confirming twice is refused.
 - `DELETE /api/categories/:name`: delete a profile you created; its expenses and bills move to "Other".
+
+## Sites and expense payments (v4.3)
+- `GET/POST /api/sites`, `PATCH/DELETE /api/sites/:id`: a site (`name` = address, optional `customer`, `income`, `notes`). Expenses and bills link to it with `site` (the site id). Deleting a site keeps its expenses and bills, only the link is removed.
+- An expense now has `payments: [{ id, amount, date, method, note }]`; `amount` is their total. Old expenses count as one payment.
+- `PATCH /api/expenses/:id`: edit details (title, payee, payeeType, category, address, notes, site).
+- `POST /api/expenses/:id/payments`, `PATCH` and `DELETE /api/expenses/:id/payments/:paymentId`: pay again, correct, or remove one payment (the only payment cannot be removed, delete the expense instead).

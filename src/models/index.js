@@ -58,12 +58,25 @@ const expenseSchema = new mongoose.Schema(
     payeeType: { type: String, enum: PAYEE_TYPES, default: "Other" },
     address: { type: String, default: "", trim: true, maxlength: 200 },   // optional: where the work / purchase was
     category: { type: String, default: "Other", trim: true, index: true },
-    amount: { type: Number, required: true, min: 0 },
-    date: { type: Date, default: Date.now, index: true },
+    amount: { type: Number, required: true, min: 0 },                 // total paid so far = sum of payments (calculated on the server)
+    date: { type: Date, default: Date.now, index: true },             // date of the first payment
     method: { type: String, default: "Cash" },
-    notes: { type: String, default: "" }
+    notes: { type: String, default: "" },
+    site: { type: String, default: "", trim: true, maxlength: 40, index: true },   // optional: id of the site profile this expense belongs to
+    payments: { type: [paymentSchema], default: [] }                  // every time money was given (date + amount), so you can pay a person again later
   },
-  { timestamps: true, versionKey: false, toJSON: idOnly }
+  {
+    timestamps: true, versionKey: false,
+    toJSON: {
+      transform(_d, ret) {
+        ret.id = String(ret._id); delete ret._id;
+        let payments = (ret.payments || []).map(p => ({ id: String(p._id), amount: p.amount, date: p.date, method: p.method, note: p.note || "" }));
+        // Expenses saved before part payments existed count as one payment.
+        if (!payments.length) payments = [{ id: "legacy", amount: ret.amount, date: ret.date, method: ret.method || "Cash", note: "" }];
+        ret.payments = payments;
+      }
+    }
+  }
 );
 export const Expense = mongoose.model("Expense", expenseSchema);
 
@@ -75,6 +88,7 @@ const payableSchema = new mongoose.Schema(
     payeeType: { type: String, enum: PAYEE_TYPES, default: "Other" },
     address: { type: String, default: "", trim: true, maxlength: 200 },   // optional: where the work is
     title: { type: String, required: true, trim: true },             // what the payment is for
+    site: { type: String, default: "", trim: true, maxlength: 40, index: true },   // optional: id of the site profile
     category: { type: String, default: "Other", trim: true, index: true },
     amount: { type: Number, required: true, min: 0 },                // total you have to pay
     date: { type: Date, default: Date.now },
@@ -164,6 +178,18 @@ const quotationSchema = new mongoose.Schema(
   { timestamps: true, versionKey: false, toJSON: { transform(_d, ret) { ret.id = ret.reference || String(ret._id); delete ret._id; delete ret.reference; } } }
 );
 export const Quotation = mongoose.model("Quotation", quotationSchema);
+
+// A site (project address) you work at. Income = what you earn from this site; its expenses and bills are linked by site id.
+const siteSchema = new mongoose.Schema(
+  {
+    name: { type: String, required: true, trim: true, maxlength: 200 },   // the site address
+    customer: { type: String, default: "", trim: true, maxlength: 120 },
+    income: { type: Number, default: 0, min: 0 },
+    notes: { type: String, default: "", maxlength: 2000 }
+  },
+  { timestamps: true, versionKey: false, toJSON: idOnly }
+);
+export const Site = mongoose.model("Site", siteSchema);
 
 // Single-document app settings (business name etc.), so nothing lives only in the browser.
 const settingsSchema = new mongoose.Schema(

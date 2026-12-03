@@ -1,11 +1,11 @@
 import { Router } from "express";
-import { Sale, Expense, Budget, Settings, Work, Payable, Category, Quotation, CATEGORIES, PAYEE_TYPES } from "../models/index.js";
+import { Sale, Expense, Budget, Settings, Work, Payable, Category, Quotation, Site, CATEGORIES, PAYEE_TYPES } from "../models/index.js";
 import { asyncRoute, clean, toDate, escapeRegex } from "../lib/util.js";
 import { money2, settle, balanceOf } from "../lib/payments.js";
 import { notifyCustomer, notifyPayee } from "../lib/notify.js";
 import { quoteTotals, cleanQuote } from "../lib/quotes.js";
 
-export const API_VERSION = "4.2.0"; // frontend checks this to detect an outdated deployment
+export const API_VERSION = "4.3.0"; // frontend checks this to detect an outdated deployment
 const router = Router();
 const STATUSES = ["Paid", "Partial", "Pending", "Overdue", "Cancelled"];
 const METHODS = ["Cash", "Bank Transfer", "Card", "Online", "Cheque", "Not recorded"];
@@ -263,6 +263,7 @@ function buildExpense(input, { partial = false } = {}) {
   if (has("date")) doc.date = toDate(input.date) || new Date();
   if (has("method")) doc.method = clean(input.method) || "Cash";
   if (has("notes")) doc.notes = clean(input.notes);
+  if (has("site")) doc.site = clean(input.site).slice(0, 40);
   return { doc };
 }
 
@@ -279,7 +280,73 @@ router.get("/expenses", asyncRoute(async (req, res) => {
 router.post("/expenses", asyncRoute(async (req, res) => {
   const { doc, error } = buildExpense(await withCategory(req.body || {}));
   if (error) return res.status(400).json({ message: error });
+  doc.date = doc.date || new Date();
+  doc.payments = [{ amount: doc.amount, date: doc.date, method: doc.method || "Cash" }];
   res.status(201).json((await Expense.create(doc)).toJSON());
+}));
+
+// ----- one expense can be paid several times: each payment keeps its own date and amount -----
+const isExpId = id => /^[a-f\d]{24}$/i.test(id);
+function legacyFix(e) { if (!e.payments.length && e.amount > 0) e.payments.push({ amount: e.amount, date: e.date || new Date(), method: e.method || "Cash" }); }
+function recalcExpense(e) {
+  e.amount = money2(e.payments.reduce((a, p) => a + p.amount, 0));
+  const first = e.payments.map(p => +new Date(p.date)).filter(Number.isFinite).sort((a, b) => a - b)[0];
+  if (first) e.date = new Date(first);
+}
+const payRef = (e, pid) => (pid === "legacy" ? e.payments[0] : e.payments.id(pid));
+
+// Edit the details (not the money): title, person, address, category, description, site.
+router.patch("/expenses/:id", asyncRoute(async (req, res) => {
+  if (!isExpId(req.params.id)) return res.status(404).json({ message: "Expense not found." });
+  const { doc, error } = buildExpense(await withCategory(req.body || {}), { partial: true });
+  if (error) return res.status(400).json({ message: error });
+  delete doc.amount; delete doc.date; delete doc.method;   // money is changed through the payments below
+  const e = await Expense.findById(req.params.id);
+  if (!e) return res.status(404).json({ message: "Expense not found." });
+  legacyFix(e);
+  Object.assign(e, doc);
+  await e.save();
+  res.json(e.toJSON());
+}));
+router.post("/expenses/:id/payments", asyncRoute(async (req, res) => {
+  if (!isExpId(req.params.id)) return res.status(404).json({ message: "Expense not found." });
+  const amount = money2(req.body?.amount);
+  if (!(amount > 0)) return res.status(400).json({ message: "Payment amount must be greater than zero." });
+  const e = await Expense.findById(req.params.id);
+  if (!e) return res.status(404).json({ message: "Expense not found." });
+  legacyFix(e);
+  e.payments.push({ amount, date: toDate(req.body?.date) || new Date(), method: METHODS.includes(req.body?.method) ? req.body.method : "Cash", note: clean(req.body?.note) });
+  recalcExpense(e);
+  await e.save();
+  res.status(201).json(e.toJSON());
+}));
+router.patch("/expenses/:id/payments/:pid", asyncRoute(async (req, res) => {
+  if (!isExpId(req.params.id)) return res.status(404).json({ message: "Expense not found." });
+  const e = await Expense.findById(req.params.id);
+  if (!e) return res.status(404).json({ message: "Expense not found." });
+  legacyFix(e);
+  const p = payRef(e, req.params.pid);
+  if (!p) return res.status(404).json({ message: "Payment not found." });
+  if (req.body?.amount !== undefined) { const a = money2(req.body.amount); if (!(a > 0)) return res.status(400).json({ message: "Payment amount must be greater than zero." }); p.amount = a; }
+  if (req.body?.date !== undefined) p.date = toDate(req.body.date) || p.date;
+  if (req.body?.method !== undefined && METHODS.includes(req.body.method)) p.method = req.body.method;
+  if (req.body?.note !== undefined) p.note = clean(req.body.note);
+  recalcExpense(e);
+  await e.save();
+  res.json(e.toJSON());
+}));
+router.delete("/expenses/:id/payments/:pid", asyncRoute(async (req, res) => {
+  if (!isExpId(req.params.id)) return res.status(404).json({ message: "Expense not found." });
+  const e = await Expense.findById(req.params.id);
+  if (!e) return res.status(404).json({ message: "Expense not found." });
+  legacyFix(e);
+  const p = payRef(e, req.params.pid);
+  if (!p) return res.status(404).json({ message: "Payment not found." });
+  if (e.payments.length <= 1) return res.status(409).json({ message: "This is the only payment. Delete the whole expense instead." });
+  e.payments.pull(p._id);
+  recalcExpense(e);
+  await e.save();
+  res.json(e.toJSON());
 }));
 router.delete("/expenses/:id", asyncRoute(async (req, res) => {
   if (!/^[a-f\d]{24}$/i.test(req.params.id)) return res.status(404).json({ message: "Expense not found." });
@@ -313,6 +380,7 @@ function buildBill(input, { partial = false } = {}) {
   }
   if (has("address")) doc.address = clean(input.address).slice(0, 200);
   if (has("payeeType")) { if (!PAYEE_TYPES.includes(input.payeeType)) return { error: "Unknown person type." }; doc.payeeType = input.payeeType; }
+  if (has("site")) doc.site = clean(input.site).slice(0, 40);
   if (has("category")) doc.category = clean(input.category) || "Other";
   if (has("date")) doc.date = toDate(input.date) || new Date();
   if (has("dueDate")) doc.dueDate = toDate(input.dueDate) || null;
@@ -569,6 +637,43 @@ router.post("/quotations/:id/confirm", asyncRoute(async (req, res) => {
 router.delete("/quotations/:id", asyncRoute(async (req, res) => {
   const q = await Quotation.findOneAndDelete({ reference: req.params.id });
   if (!q) return res.status(404).json({ message: "Quotation not found." });
+  res.json({ deleted: req.params.id });
+}));
+
+// ---------- Sites: a project address with the income you earn from it. Expenses / bills link to it with `site`. ----------
+function buildSite(input, { partial = false } = {}) {
+  const doc = {}, has = k => input[k] !== undefined;
+  if (!partial || has("name")) { doc.name = clean(input.name).slice(0, 200); if (!doc.name) return { error: "Enter the site address." }; }
+  if (has("customer")) doc.customer = clean(input.customer).slice(0, 120);
+  if (has("income")) { doc.income = Number(input.income || 0); if (!Number.isFinite(doc.income) || doc.income < 0) return { error: "Income must be zero or more." }; doc.income = money2(doc.income); }
+  if (has("notes")) doc.notes = clean(input.notes).slice(0, 2000);
+  return { doc };
+}
+router.get("/sites", asyncRoute(async (_req, res) => res.json((await Site.find().sort({ createdAt: -1 }).limit(1000)).map(x => x.toJSON()))));
+router.post("/sites", asyncRoute(async (req, res) => {
+  const { doc, error } = buildSite(req.body || {});
+  if (error) return res.status(400).json({ message: error });
+  if (await Site.findOne({ name: new RegExp(`^${escapeRegex(doc.name)}$`, "i") })) return res.status(409).json({ message: "A site with this address already exists." });
+  res.status(201).json((await Site.create(doc)).toJSON());
+}));
+router.patch("/sites/:id", asyncRoute(async (req, res) => {
+  if (!isExpId(req.params.id)) return res.status(404).json({ message: "Site not found." });
+  const { doc, error } = buildSite(req.body || {}, { partial: true });
+  if (error) return res.status(400).json({ message: error });
+  const site = await Site.findById(req.params.id);
+  if (!site) return res.status(404).json({ message: "Site not found." });
+  if (doc.name && doc.name.toLowerCase() !== site.name.toLowerCase() && (await Site.findOne({ name: new RegExp(`^${escapeRegex(doc.name)}$`, "i") }))) return res.status(409).json({ message: "A site with this address already exists." });
+  Object.assign(site, doc);
+  await site.save();
+  res.json(site.toJSON());
+}));
+// Deleting a site keeps its expenses and bills; they are just no longer linked to a site.
+router.delete("/sites/:id", asyncRoute(async (req, res) => {
+  if (!isExpId(req.params.id)) return res.status(404).json({ message: "Site not found." });
+  const site = await Site.findByIdAndDelete(req.params.id);
+  if (!site) return res.status(404).json({ message: "Site not found." });
+  await Expense.updateMany({ site: req.params.id }, { $set: { site: "" } });
+  await Payable.updateMany({ site: req.params.id }, { $set: { site: "" } });
   res.json({ deleted: req.params.id });
 }));
 
